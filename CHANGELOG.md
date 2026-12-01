@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- `app front-door --command <name>` (repeatable, and a `commands` parameter of the MCP
+  `app_front_door` tool) names the commands of a CLI instead of reading them from the recorded
+  cases. A tool that takes a file first as well as subcommands (`tool data.csv` next to
+  `tool check x`) got no commands from one such case, and `app wire --command check` then
+  refused. Without the flag, `front-door` now prints a note when a free first argument kept words
+  out of the commands: it names the argument, the words and the flags that name them. The note is
+  also in `--json` as `notes` (#1167).
 - PyO3 bindings convert large structured values faster (#1072). A result is turned into Python
   objects while it is taken apart, so it is freed as it goes instead of in a second pass over
   the whole tree, and tuples are filled in place. Arguments no longer copy each value twice:

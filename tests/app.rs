@@ -230,6 +230,7 @@ fn front_door_then_wire(repo: &Path) {
         repo,
         library: false,
         check: true,
+        commands: &[],
     })
     .unwrap();
     assert_eq!(
@@ -684,6 +685,7 @@ fn lift_end_to_end(repo: &Path, run: &str, semantics: &Semantics, original: &str
         repo,
         library: false,
         check: true,
+        commands: &[],
     })
     .unwrap();
     let replay = door.replay.unwrap();
@@ -986,6 +988,7 @@ fn wired_with_glue(glue: &str, body: Option<&str>) -> PathBuf {
         repo: &repo,
         library: false,
         check: false,
+        commands: &[],
     })
     .unwrap();
     write_unit(&repo, "cheat-rs", WORDCOUNT_PORT);
@@ -1543,6 +1546,137 @@ fn a_library_front_door_prints_one_export_in_the_singular() {
         printed.contains("public API: one.ts (1 export)\n"),
         "{printed}"
     );
+}
+
+/// A tool that takes a file as its first argument and also has subcommands: one recorded case of
+/// `tool data.csv` next to `check` and `fmt` cases.
+fn free_first_repo(name: &str) -> PathBuf {
+    let repo = one_off(name, &[("cli.py", "print('hi')\n")]);
+    let cases_dir = repo.join("rust/app-cases");
+    std::fs::create_dir_all(&cases_dir).unwrap();
+    std::fs::write(
+        cases_dir.join("rust-anything.json"),
+        "{\"schema\":\"rust-anything/app@1\",\"name\":\"tool\",\"run\":[\"python3\",\"cli.py\"],\"timeout_secs\":30,\"recorded\":[\"a\",\"b\",\"c\"]}\n",
+    )
+    .unwrap();
+    for (case, args) in [
+        ("a", "[\"data.csv\"]"),
+        ("b", "[\"check\", \"x\"]"),
+        ("c", "[\"fmt\"]"),
+    ] {
+        std::fs::write(
+            cases_dir.join(format!("{case}.toml")),
+            format!("args = {args}\nstdout = \"hi\\n\"\n"),
+        )
+        .unwrap();
+    }
+    repo
+}
+
+#[test]
+fn front_door_command_names_the_commands_a_free_first_argument_would_hide() {
+    let repo = free_first_repo("front-door-command");
+    let door = |extra: &[&str]| {
+        let out = common::cli()
+            .args(["app", "front-door", ".", "--no-check"])
+            .args(extra)
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        let state = front_door::State::load(&repo).ok();
+        let _ = std::fs::remove_dir_all(repo.join(front_door::APP_DIR));
+        (out, state)
+    };
+
+    let (plain, state) = door(&[]);
+    assert!(plain.status.success(), "{plain:?}");
+    let printed = String::from_utf8_lossy(&plain.stdout).into_owned();
+    assert_eq!(state.unwrap().commands, Vec::<String>::new());
+    assert!(
+        printed.contains("commands: none (one root command)"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains(
+            "Note: `data.csv` is a free first argument, so `check`, `fmt` are not treated as commands; pass `--command check --command fmt` if they are"
+        ),
+        "{printed}"
+    );
+
+    let (named, state) = door(&["--command", "check", "--command", "fmt"]);
+    assert!(named.status.success(), "{named:?}");
+    let printed = String::from_utf8_lossy(&named.stdout).into_owned();
+    assert_eq!(state.unwrap().commands, ["check", "fmt"]);
+    assert!(printed.contains("commands: check, fmt"), "{printed}");
+    assert!(!printed.contains("Note:"), "{printed}");
+
+    let (bad, state) = door(&["--command", "./x"]);
+    assert!(!bad.status.success(), "{bad:?}");
+    assert!(state.is_none());
+    let err = String::from_utf8_lossy(&bad.stderr);
+    assert!(
+        err.contains("`--command ./x` is not a command name"),
+        "{err}"
+    );
+    std::fs::remove_dir_all(&repo).unwrap();
+}
+
+#[test]
+fn front_door_json_carries_the_note_and_the_named_commands() {
+    let repo = free_first_repo("front-door-command-json");
+    let door = |extra: &[&str]| -> serde_json::Value {
+        let out = common::cli()
+            .args(["app", "front-door", ".", "--no-check", "--json"])
+            .args(extra)
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let _ = std::fs::remove_dir_all(repo.join(front_door::APP_DIR));
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    let plain = door(&[]);
+    assert_eq!(plain["commands"], serde_json::json!([]));
+    let note = plain["notes"][0].as_str().unwrap();
+    assert!(
+        note.starts_with("`data.csv` is a free first argument, so `check`, `fmt` are not"),
+        "{note}"
+    );
+    let named = door(&["--command", "fmt", "--command", "check"]);
+    assert_eq!(named["commands"], serde_json::json!(["check", "fmt"]));
+    assert!(named.get("notes").is_none(), "{named}");
+    std::fs::remove_dir_all(&repo).unwrap();
+}
+
+#[test]
+fn front_door_command_is_refused_on_a_server_and_on_a_library() {
+    let server = one_off("front-door-command-server", &[("server.py", "pass\n")]);
+    let cases_dir = server.join("rust/app-cases");
+    std::fs::create_dir_all(&cases_dir).unwrap();
+    std::fs::write(
+        cases_dir.join("rust-anything.json"),
+        "{\"schema\":\"rust-anything/app@1\",\"name\":\"srv\",\"run\":[\"python3\",\"server.py\"],\"timeout_secs\":30,\"http\":{},\"recorded\":[]}\n",
+    )
+    .unwrap();
+    let library = one_off(
+        "front-door-command-library",
+        &[("lib.py", "def f(): pass\n")],
+    );
+    for (repo, wanted) in [
+        (&server, "this is a server"),
+        (&library, "a library has no commands"),
+    ] {
+        let out = common::cli()
+            .args(["app", "front-door", ".", "--no-check", "--command", "check"])
+            .current_dir(repo)
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{out:?}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("`--command`") && err.contains(wanted), "{err}");
+        assert!(!repo.join(front_door::APP_DIR).exists());
+        std::fs::remove_dir_all(repo).unwrap();
+    }
 }
 
 #[test]

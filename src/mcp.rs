@@ -959,6 +959,7 @@ fn tool_schemas() -> Value {
                 "repo": { "type": "string", "description": "Repository root." },
                 "check": { "type": "boolean", "description": "Build and replay (default true)." },
                 "library": { "type": "boolean", "description": "Treat the repository as a library even if it has a main: the front door is a Rust crate with the public API, re-exporting each wired unit's port. Found by default when there is no main and no server." },
+                "commands": { "type": "array", "items": { "type": "string" }, "description": "A CLI: the commands to route, used as given instead of the ones read from the recorded cases. Needed when a free first argument (a file, a script, an expression) leaves the recording without commands." },
             }, "required": ["repo"] },
         },
         {
@@ -1709,6 +1710,7 @@ fn call(name: &str, args: &Value) -> Result<Value> {
                 repo: &repo,
                 library: opt_bool(args, "library")?.unwrap_or(false),
                 check: opt_bool(args, "check")?.unwrap_or(true),
+                commands: &strings("commands")?,
             })?)?
         }
         "app_wire" => {
@@ -2038,6 +2040,36 @@ mod tests {
             "{err:#}"
         );
         assert!(!marker.exists(), "the test command ran before the refusal");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn app_front_door_takes_the_commands_to_route() {
+        let dir =
+            std::env::temp_dir().join(format!("rust-anything-mcp-1167-{}", std::process::id()));
+        let cases = dir.join("rust/app-cases");
+        std::fs::create_dir_all(&cases).unwrap();
+        std::fs::write(
+            cases.join("rust-anything.json"),
+            "{\"schema\":\"rust-anything/app@1\",\"name\":\"tool\",\"run\":[\"python3\",\"cli.py\"],\"timeout_secs\":30,\"recorded\":[\"a\",\"b\"]}\n",
+        )
+        .unwrap();
+        std::fs::write(cases.join("a.toml"), "args = [\"data.csv\"]\n").unwrap();
+        std::fs::write(cases.join("b.toml"), "args = [\"check\", \"x\"]\n").unwrap();
+        let root = dir.to_str().unwrap();
+        let plain = call("app_front_door", &json!({ "repo": root, "check": false })).unwrap();
+        assert_eq!(plain["commands"], json!([]));
+        assert!(
+            plain["notes"][0].as_str().unwrap().contains("`check`"),
+            "{plain}"
+        );
+        std::fs::remove_dir_all(dir.join("rust/app")).unwrap();
+        let named = call(
+            "app_front_door",
+            &json!({ "repo": root, "check": false, "commands": ["check"] }),
+        )
+        .unwrap();
+        assert_eq!(named["commands"], json!(["check"]));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

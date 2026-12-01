@@ -385,6 +385,7 @@ Runs the original's code or commands.
 | `repo` | string | yes | Repository root. |
 | `check` | boolean |  | Build and replay (default true). |
 | `library` | boolean |  | Treat the repository as a library even if it has a main: the front door is a Rust crate with the public API, re-exporting each wired unit's port. Found by default when there is no main and no server. |
+| `commands` | string[] |  | A CLI: the commands to route, used as given instead of the ones read from the recorded cases. Needed when a free first argument (a file, a script, an expression) leaves the recording without commands. |
 
 ## Wire unit into app
 

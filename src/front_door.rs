@@ -196,23 +196,41 @@ pub(crate) fn ident(name: &str) -> String {
     out
 }
 
+/// The first argument of the first successful case that is neither a word nor a flag
+/// (`foo.bar[0]`, `./x.json`): it shows that the first argument is the app's own free text.
+fn free_first_argument(cases: &[(Vec<String>, bool)]) -> Option<&str> {
+    cases.iter().find_map(|(args, ok)| {
+        args.first()
+            .filter(|a| *ok && !app::is_word(a) && !a.starts_with('-'))
+            .map(String::as_str)
+    })
+}
+
+/// The words that open a successful case: what would be commands without a free first argument.
+fn first_words(cases: &[(Vec<String>, bool)]) -> BTreeSet<String> {
+    cases
+        .iter()
+        .filter(|(args, ok)| *ok && args.first().is_some_and(|a| app::is_word(a)))
+        .map(|(args, _)| args[0].clone())
+        .collect()
+}
+
 /// The commands (first arguments of cases the original ran successfully) and the flags seen with
 /// each; the key `""` holds the flags of an app without commands. A successful case whose first
 /// argument is neither a word nor a flag (`foo.bar[0]`, `./x.json`) shows that the first argument
-/// is the app's own free text, so the words there are values too and the app has no commands.
+/// is the app's own free text, so the words there are values too and the app has no commands,
+/// unless `explicit` names the commands: then they are used as given and nothing is inferred.
 fn infer_cli(
     cases: &[(Vec<String>, bool)],
+    explicit: &[String],
 ) -> (Vec<String>, BTreeMap<String, BTreeMap<String, Flag>>) {
-    let free_first = cases.iter().any(|(args, ok)| {
-        *ok && args
-            .first()
-            .is_some_and(|a| !app::is_word(a) && !a.starts_with('-'))
-    });
-    let commands: BTreeSet<String> = cases
-        .iter()
-        .filter(|(args, ok)| !free_first && *ok && args.first().is_some_and(|a| app::is_word(a)))
-        .map(|(args, _)| args[0].clone())
-        .collect();
+    let commands: BTreeSet<String> = if !explicit.is_empty() {
+        explicit.iter().cloned().collect()
+    } else if free_first_argument(cases).is_some() {
+        BTreeSet::new()
+    } else {
+        first_words(cases)
+    };
     let mut flags: BTreeMap<String, BTreeMap<String, Flag>> = BTreeMap::new();
     for (args, ok) in cases {
         if !ok {
@@ -254,6 +272,35 @@ fn infer_cli(
         }
     }
     (commands.into_iter().collect(), flags)
+}
+
+/// Says which words a free first argument kept out of the commands, so a CLI that takes both a
+/// file and subcommands learns that `--command` is the way to name them.
+fn free_first_note(cases: &[(Vec<String>, bool)]) -> Option<String> {
+    const SHOWN: usize = 8;
+    let free = free_first_argument(cases)?;
+    let words = first_words(cases);
+    if words.is_empty() {
+        return None;
+    }
+    let shown: Vec<&String> = words.iter().take(SHOWN).collect();
+    let names = shown
+        .iter()
+        .map(|w| format!("`{w}`"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let more = match words.len() - shown.len() {
+        0 => String::new(),
+        n => format!(" and {n} more"),
+    };
+    let flags = shown
+        .iter()
+        .map(|w| format!("--command {w}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    Some(format!(
+        "`{free}` is a free first argument, so {names}{more} are not treated as commands; pass `{flags}` if they are"
+    ))
 }
 
 fn arg_lines(flags: Option<&BTreeMap<String, Flag>>, indent: &str) -> String {
@@ -772,6 +819,8 @@ pub struct FrontDoorOptions<'a> {
     pub library: bool,
     /// Build the front door and replay the recorded cases against it.
     pub check: bool,
+    /// A CLI: the commands to route, used as given instead of the ones the cases show.
+    pub commands: &'a [String],
 }
 
 #[derive(Debug, Serialize)]
@@ -786,6 +835,9 @@ pub struct FrontDoorOutcome {
     pub flags: BTreeMap<String, BTreeMap<String, Flag>>,
     pub files: Vec<String>,
     pub replay: Option<ReplayOutcome>,
+    /// Things the recording showed that the scaffold did not act on.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
 }
 
 pub fn front_door(opts: &FrontDoorOptions) -> Result<FrontDoorOutcome> {
@@ -803,6 +855,10 @@ pub fn front_door(opts: &FrontDoorOptions) -> Result<FrontDoorOutcome> {
     let config = match config {
         Some(c) if !opts.library => c,
         _ => {
+            ensure!(
+                opts.commands.is_empty(),
+                "`--command` names the commands of a recorded CLI: run `rust-anything app record` first (a library has no commands)"
+            );
             let report = crate::analyze::analyze(&repo)?;
             let shape = crate::whole_app::whole_app(&repo, &report).shape;
             ensure!(
@@ -815,6 +871,10 @@ pub fn front_door(opts: &FrontDoorOptions) -> Result<FrontDoorOutcome> {
     };
     let binary = package_name(&config.name);
     if let Some(http) = &config.http {
+        ensure!(
+            opts.commands.is_empty(),
+            "`--command` names the commands of a CLI, and this is a server: its routes come from the recorded requests"
+        );
         ensure!(
             http.port.is_none(),
             "the front door starts the original on a port of its own: make the original take its port from PORT or `{{port}}` in its command, then record again without --port"
@@ -856,7 +916,18 @@ pub fn front_door(opts: &FrontDoorOptions) -> Result<FrontDoorOutcome> {
             routes,
         );
     }
-    let (commands, flags) = infer_cli(&app::recorded_args(&repo)?);
+    for command in opts.commands {
+        ensure!(
+            app::is_word(command),
+            "`--command {command}` is not a command name: use letters, digits, `-` and `_`, starting with a letter"
+        );
+    }
+    let recorded = app::recorded_args(&repo)?;
+    let (commands, flags) = infer_cli(&recorded, opts.commands);
+    let notes: Vec<String> = match opts.commands {
+        [] => free_first_note(&recorded).into_iter().collect(),
+        _ => Vec::new(),
+    };
     let description = toml_edit::Value::from(format!(
         "Front door for `{}`, generated by rust-anything: Rust owns the entry point, the original answers what is not ported yet",
         config.name
@@ -889,7 +960,7 @@ pub fn front_door(opts: &FrontDoorOptions) -> Result<FrontDoorOutcome> {
     };
     let mut files = files;
     files.push(("src/units/mod.rs", units_rs(&state)));
-    finish_front_door(
+    let mut outcome = finish_front_door(
         &repo,
         opts,
         state,
@@ -898,7 +969,9 @@ pub fn front_door(opts: &FrontDoorOptions) -> Result<FrontDoorOutcome> {
         commands,
         flags,
         Vec::new(),
-    )
+    )?;
+    outcome.notes = notes;
+    Ok(outcome)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -944,6 +1017,7 @@ fn finish_front_door(
         flags,
         files: written,
         replay,
+        notes: Vec::new(),
     })
 }
 
@@ -1447,20 +1521,23 @@ mod tests {
 
     #[test]
     fn commands_and_flags_come_from_successful_cases() {
-        let (commands, flags) = infer_cli(&[
-            case(&["div", "7", "2"], true),
-            case(&["show", "--json", "-v", "x"], true),
-            case(&["show", "--width=3"], true),
-            case(&["nope"], false),
-            case(&["--help"], true),
-        ]);
+        let (commands, flags) = infer_cli(
+            &[
+                case(&["div", "7", "2"], true),
+                case(&["show", "--json", "-v", "x"], true),
+                case(&["show", "--width=3"], true),
+                case(&["nope"], false),
+                case(&["--help"], true),
+            ],
+            &[],
+        );
         assert_eq!(commands, ["div", "show"]);
         let show = &flags["show"];
         assert!(!show["json"].takes_value);
         assert!(show["width"].takes_value);
         assert_eq!(show["short-v"].short, Some('v'));
         assert!(!flags.contains_key("div") || flags["div"].is_empty());
-        let (none, root) = infer_cli(&[case(&["-n", "5", "file.txt"], true)]);
+        let (none, root) = infer_cli(&[case(&["-n", "5", "file.txt"], true)], &[]);
         assert!(none.is_empty());
         assert!(root[""].contains_key("short-n"));
     }
@@ -1468,16 +1545,92 @@ mod tests {
     #[test]
     fn a_free_text_first_argument_is_not_a_command() {
         // `jp.py <expression>`: some expressions look like words, others do not.
-        let (commands, flags) = infer_cli(&[
-            case(&["foo"], true),
-            case(&["bar"], true),
-            case(&["foo.bar[0]"], true),
-            case(&["--ast", "foo"], true),
-            case(&["-f", "data.json", "a"], true),
-        ]);
+        let (commands, flags) = infer_cli(
+            &[
+                case(&["foo"], true),
+                case(&["bar"], true),
+                case(&["foo.bar[0]"], true),
+                case(&["--ast", "foo"], true),
+                case(&["-f", "data.json", "a"], true),
+            ],
+            &[],
+        );
         assert!(commands.is_empty(), "{commands:?}");
         assert!(flags[""].contains_key("ast"));
         assert!(flags[""].contains_key("short-f"));
+    }
+
+    fn words(names: &[&str]) -> Vec<String> {
+        names.iter().map(|n| n.to_string()).collect()
+    }
+
+    #[test]
+    fn named_commands_survive_a_free_first_argument() {
+        // `tool data.csv` next to `tool check x` and `tool fmt`: the cases alone give no commands.
+        let cases = [
+            case(&["data.csv"], true),
+            case(&["check", "x"], true),
+            case(&["check", "--strict", "y"], true),
+            case(&["fmt"], true),
+        ];
+        let (inferred, _) = infer_cli(&cases, &[]);
+        assert!(inferred.is_empty(), "{inferred:?}");
+        let (commands, flags) = infer_cli(&cases, &words(&["fmt", "check", "fmt"]));
+        assert_eq!(commands, ["check", "fmt"]);
+        assert!(flags["check"].contains_key("strict"));
+        assert!(!flags.contains_key(""), "{flags:?}");
+        let door = cli_rs("tool", &commands, &flags);
+        assert!(door.contains("Command::new(\"check\")"), "{door}");
+        assert!(door.contains("Command::new(\"fmt\")"), "{door}");
+    }
+
+    #[test]
+    fn a_named_command_no_case_runs_is_still_routed() {
+        let (commands, flags) = infer_cli(&[case(&["data.csv"], true)], &words(&["check"]));
+        assert_eq!(commands, ["check"]);
+        assert!(flags.is_empty(), "{flags:?}");
+    }
+
+    #[test]
+    fn the_note_names_the_free_argument_and_the_words_it_kept_out() {
+        let note = free_first_note(&[
+            case(&["data.csv"], true),
+            case(&["fmt"], true),
+            case(&["check", "x"], true),
+            case(&["nope"], false),
+        ])
+        .unwrap();
+        assert_eq!(
+            note,
+            "`data.csv` is a free first argument, so `check`, `fmt` are not treated as commands; \
+             pass `--command check --command fmt` if they are"
+        );
+    }
+
+    #[test]
+    fn the_note_names_the_first_free_argument_and_caps_a_long_list() {
+        let mut cases = vec![case(&["./a.json"], true), case(&["b.json"], true)];
+        cases.extend((0..12).map(|i| case(&[&format!("w{i:02}")], true)));
+        let note = free_first_note(&cases).unwrap();
+        assert!(
+            note.starts_with("`./a.json` is a free first argument"),
+            "{note}"
+        );
+        assert!(note.contains("`w07` and 4 more are not"), "{note}");
+        assert!(!note.contains("w08"), "{note}");
+    }
+
+    #[test]
+    fn there_is_no_note_without_a_free_argument_or_without_words_to_keep_out() {
+        assert_eq!(
+            free_first_note(&[case(&["div", "7", "2"], true), case(&["show"], true)]),
+            None
+        );
+        assert_eq!(
+            free_first_note(&[case(&["data.csv"], true), case(&["check"], false)]),
+            None
+        );
+        assert_eq!(free_first_note(&[case(&["data.csv", "check"], true)]), None);
     }
 
     fn wire_repo(tag: &str, commands: &[&str], crates: &[&str]) -> PathBuf {

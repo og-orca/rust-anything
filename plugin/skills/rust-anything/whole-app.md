@@ -153,7 +153,9 @@ its own and proxies to it, for a library (no `main`, no server, or `--library`) 
 that lists every unit's exports. `replay` against the front door must match 100% before any unit
 moves. Count the fallbacks: the **fallback rate** is the share of cases (for a library, of public
 exports) the original still answers, and it only goes down. The code in `rust/app` is yours once
-scaffolded: `front-door` never overwrites it.
+scaffolded: `front-door` never overwrites it. A CLI that takes a file or script first as well as
+subcommands gets no commands from the recording (the command prints a note naming the words it
+kept out): give them with `--command <name>`, once for each.
 
 ## 5. Port every unit
 

@@ -876,6 +876,11 @@ enum AppCmd {
         /// crate with the public API (found by default when there is no main and no server).
         #[arg(long)]
         library: bool,
+        /// A command of the CLI. Repeatable. Names the commands to route instead of reading them
+        /// from the recorded cases, which a free first argument (a file, a script, an
+        /// expression) would otherwise empty.
+        #[arg(long = "command")]
+        commands: Vec<String>,
         /// Print the machine-readable report as JSON.
         #[arg(long)]
         json: bool,
@@ -2567,12 +2572,14 @@ fn run_app(command: AppCmd) -> Result<ExitCode> {
             repo,
             no_check,
             library,
+            commands,
             json,
         } => {
             let outcome = front_door::front_door(&front_door::FrontDoorOptions {
                 repo: &repo,
                 library,
                 check: !no_check,
+                commands: &commands,
             })?;
             if json {
                 say!("{}", serde_json::to_string_pretty(&outcome)?);
@@ -2608,6 +2615,9 @@ fn run_app(command: AppCmd) -> Result<ExitCode> {
                         format!("commands: {}", outcome.commands.join(", "))
                     }
                 );
+                for note in &outcome.notes {
+                    say!("Note: {note}");
+                }
                 for file in &outcome.files {
                     say!("  {file}");
                 }
